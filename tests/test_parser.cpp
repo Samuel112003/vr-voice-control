@@ -3,6 +3,9 @@
 #include <voicecontrol/voicecontrol.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <utility>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -29,12 +32,18 @@ using Log = std::vector<std::string>;
 ///  - 1 caméra (type à acteur unique)     : avance, zoome, allume
 ///  - 1 lampe  (type à acteur unique)     : allume
 ///  - ordre global                         : urgence
+/// `implicitSingleActor` : la plupart des tests portent sur le repli vers
+/// l'acteur seul de son type, qu'ils activent ; le défaut de la bibliothèque
+/// (désactivé) est testé dans testImplicitSingleActor().
 struct Scene {
     vc::VoiceController ctrl;
     Log log;
     std::vector<vc::Rejection> rejections;
+    vc::ActorType* cameraType = nullptr;
+    vc::ActorType* lampeType = nullptr;
 
-    Scene() {
+    explicit Scene(bool implicitSingleActor = true) {
+        ctrl.setImplicitSingleActor(implicitSingleActor);
         auto& v = ctrl.vocabulary();
         auto& avance = v.term({"avance", "avancez"});
         auto& recule = v.term({"recule", "reculez"});
@@ -80,6 +89,8 @@ struct Scene {
         auto& lampe = v.actorType(v.term({"lampes"}));
         lampe.order({allume}, record("allume"));
         v.actor(lampe, v.term({"lampe"}));
+        cameraType = &camera;
+        lampeType = &lampe;
 
         v.order({urgence}, [this](const vc::Arguments&) { log.push_back("global:urgence"); });
 
@@ -413,6 +424,273 @@ static void testSelection() {
     CHECK((s.say("recule zoome") == Log{"refus:recule", "caméra:zoome"}));
 }
 
+static void testImplicitSingleActor() {
+    using Reason = vc::Rejection::Reason;
+    Scene s(false);   // réglage par défaut de la bibliothèque
+    vc::VoiceController fresh;
+    CHECK(!fresh.implicitSingleActor());   // désactivé par défaut
+
+    // Désactivé : l'acteur seul de son type doit être nommé
+    CHECK(s.say("zoome").empty());
+    CHECK(s.rejections.size() == 1 && s.rejections[0].reason == Reason::NoRecipient);
+    CHECK(s.say("drone un zoome").empty() && s.ctrl.targets()[0]->name() == "drone 1");
+    // Le cas qui motive le défaut : la cible a été désélectionnée, « avance » ne part pas vers la caméra
+    s.ctrl.clearTargets();
+    CHECK(s.say("avance").empty() && s.rejections[0].reason == Reason::NoRecipient);
+    // Nommé, il obéit ; les ordres globaux restent toujours actifs
+    CHECK((s.say("caméra zoome") == Log{"caméra:zoome"}));
+    s.ctrl.clearTargets();
+    CHECK((s.say("urgence") == Log{"global:urgence"}));
+
+    // Exception par type : la caméra peut être pilotée sans être nommée, pas la lampe
+    s.cameraType->setImplicitSingleActor(true);
+    CHECK((s.say("zoome") == Log{"caméra:zoome"}));
+    s.ctrl.clearTargets();
+    CHECK((s.say("allume") == Log{"caméra:allume"}));   // la lampe n'est pas candidate : pas d'ambiguïté
+
+    // Activé globalement, avec la lampe exclue : la caméra seule reste candidate
+    s.ctrl.setImplicitSingleActor(true);
+    s.lampeType->setImplicitSingleActor(false);
+    s.ctrl.clearTargets();
+    CHECK((s.say("allume") == Log{"caméra:allume"}));
+    // L'exception par type peut être retirée : le réglage global s'applique de nouveau (ambigu)
+    s.lampeType->clearImplicitSingleActor();
+    s.ctrl.clearTargets();
+    CHECK(s.say("allume").empty() && s.rejections[0].reason == Reason::Ambiguous);
+
+    // Réglable à tout moment
+    s.ctrl.setImplicitSingleActor(false);
+    s.cameraType->clearImplicitSingleActor();
+    s.ctrl.clearTargets();
+    CHECK(s.say("zoome").empty());
+    CHECK(s.cameraType->implicitSingleActor() == std::nullopt && s.lampeType->implicitSingleActor() == std::nullopt);
+}
+
+static void testNumbers() {
+    auto num = [](const std::string& text) { return vc::readNumber(vc::tokenize(text), 0); };
+    auto is = [&](const std::string& text, double value, std::size_t end) {
+        auto n = num(text);
+        return n && std::abs(n->value - value) < 1e-9 && n->end == end;
+    };
+    CHECK(is("deux", 2, 1));
+    CHECK(is("zéro", 0, 1));
+    CHECK(is("vingt et un", 21, 3));
+    CHECK(is("vingt-et-un", 21, 1));
+    CHECK(is("soixante et onze", 71, 3));
+    CHECK(is("quatre vingt dix sept", 97, 4));
+    CHECK(is("quatre-vingt-dix-sept", 97, 1));
+    CHECK(is("deux cent trois", 203, 3));
+    CHECK(is("mille neuf cent quatre vingt", 1980, 5));
+    CHECK(is("trois virgule cinq", 3.5, 3));
+    CHECK(is("un virgule zéro cinq", 1.05, 4));
+    CHECK(is("moins deux", -2, 2));
+    CHECK(is("42", 42, 1));
+    CHECK(is("2,5", 2.5, 1));    // séparateur décimal conservé par la normalisation
+    CHECK(is("-3", -3, 1));
+    CHECK(is("trois cinq", 3, 1));     // deux nombres collés ne fusionnent pas
+    CHECK(is("vingt et drone", 20, 1));
+    CHECK(num("trois virgule cinq")->isInteger == false && num("vingt et un")->isInteger);
+    CHECK(!num("et") && !num("moins") && !num("drone"));
+}
+
+static void testParameters() {
+    using namespace std::chrono_literals;
+    using Reason = vc::Rejection::Reason;
+    enum class Mode { Lent, Rapide };
+
+    vc::VoiceController ctrl;
+    auto& v = ctrl.vocabulary();
+    Log log;
+    std::vector<vc::Rejection> rejections;
+    ctrl.onUnhandled([&](const vc::Rejection& r) { rejections.push_back(r); });
+    auto say = [&](const std::string& text) {
+        log.clear();
+        rejections.clear();
+        ctrl.handleText(text);
+        return log;
+    };
+    auto rec = [&log](const std::string& what) {
+        return [&log, what](const vc::Actor& a, const vc::Arguments& args) {
+            std::string e = a.name() + ":" + what;
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                const std::any& x = args.values[i];
+                if (x.type() == typeid(long long)) e += " " + std::to_string(args.integer(i));
+                else if (x.type() == typeid(double)) e += " " + std::to_string(args.decimal(i)).substr(0, 4);
+                else if (x.type() == typeid(const vc::Term*)) e += " " + args.term(i).name();
+                else if (x.type() == typeid(std::string)) e += " " + args.word(i);
+                else if (x.type() == typeid(char)) e += std::string(" ") + args.character(i);
+                else if (x.type() == typeid(bool)) e += args.boolean(i) ? " vrai" : " faux";
+                else if (x.type() == typeid(std::chrono::milliseconds)) e += " " + std::to_string(args.duration(i).count()) + "ms";
+                else if (x.type() == typeid(Mode)) e += args.get<Mode>(i) == Mode::Rapide ? " rapide" : " lent";
+                else if (x.type() == typeid(std::vector<const vc::Actor*>))
+                    for (const vc::Actor* o : args.actorsAt(i)) e += " @" + o->name();
+                else e += " ?";
+            }
+            log.push_back(e);
+        };
+    };
+
+    v.fillers({"de", "à", "en", "le", "et", "sur", "degrés", "fois"});
+    auto& drone = v.actorType(v.term({"drones"}));
+    drone.order({v.term({"avance", "avancez"}), vc::integer(1, 10).orDefault(1)}, rec("avance"));
+    drone.order({v.term({"tourne"}), {v.term({"gauche"}), v.term({"droite"})}, vc::decimal(0, 360)}, rec("tourne"));
+    auto& x = v.term({"x"});
+    auto& y = v.term({"y"});
+    drone.order({v.term({"va"}), x, vc::decimal(), y, vc::decimal()}, rec("va"));
+    drone.order({v.term({"couleur"}), vc::oneOf({"rouge", "vert", "bleu ciel"})}, rec("couleur"));
+    drone.order({v.term({"mode"}), vc::oneOf<Mode>({{{"lent", "doucement"}, Mode::Lent}, {{"rapide", "vite"}, Mode::Rapide}})},
+                rec("mode"));
+    drone.order({v.term({"lettre"}), vc::character()}, rec("lettre"));
+    drone.order({v.term({"lumière"}), vc::boolean({"allumée", "on"}, {"éteinte", "off"})}, rec("lumière"));
+    drone.order({v.term({"attends"}), vc::duration()}, rec("attends"));
+    drone.order({v.term({"choisis"}), vc::ordinal(1, 10)}, rec("choisis"));
+    drone.order({v.term({"monte"}), vc::integer()}, rec("monte"));
+    drone.order({v.term({"vise"}), vc::integer(150, 250)}, rec("vise"));
+    drone.order({v.term({"tire sur"}), vc::actors({drone}), vc::integer(1, 5).orDefault(1)}, rec("tire"));
+    // Type sur mesure : deux nombres (« point trois cinq »)
+    using Point = std::pair<double, double>;
+    drone.order({v.term({"point"}),
+                 vc::custom<Point>("point",
+                                   [](const std::vector<std::string>& w, std::size_t p) -> std::optional<std::pair<Point, std::size_t>> {
+                                       auto a = vc::readNumber(w, p);
+                                       if (!a) return std::nullopt;
+                                       auto b = vc::readNumber(w, a->end);
+                                       if (!b) return std::nullopt;
+                                       return {{{a->value, b->value}, b->end}};
+                                   })},
+                [&log](const vc::Actor& a, const vc::Arguments& args) {
+                    const auto& pt = args.get<Point>(0);
+                    log.push_back(a.name() + ":point " + std::to_string(int(pt.first)) + "," + std::to_string(int(pt.second)));
+                });
+    v.actor(drone, v.term({"drone 1", "drone un"}));
+    v.actor(drone, v.term({"drone 2", "drone deux"}));
+    v.actor(drone, v.term({"drone 3", "drone trois"}));
+
+    // Entier, valeur par défaut, mots de liaison, chiffres
+    CHECK((say("drone un avance") == Log{"drone 1:avance 1"}));
+    CHECK((say("drone un avance de trois") == Log{"drone 1:avance 3"}));
+    CHECK((say("drone un avance 4") == Log{"drone 1:avance 4"}));
+    // Homophones : Vosk écrit souvent « deux » pour le mot de liaison « de ».
+    // Sans déclaration, « deux » est lu tel quel...
+    CHECK((say("drone un avance deux trois") == Log{"drone 1:avance 2"}));
+    v.homophone("deux", "de");
+    // ... déclaré, il est lu de préférence comme « de » devant une valeur
+    CHECK((say("drone un avance deux trois") == Log{"drone 1:avance 3"}));
+    CHECK((say("drone un attends deux trois secondes") == Log{"drone 1:attends 3000ms"}));
+    CHECK((say("drone un tourne à gauche deux quarante-cinq") == Log{"drone 1:tourne gauche 45.0"}));
+    // même quand « deux » pourrait faire partie du nombre : « deux cents » = « de cent »
+    CHECK((say("drone un tourne à gauche deux cents degrés") == Log{"drone 1:tourne gauche 100."}));
+    CHECK((say("drone un tourne à gauche de deux cents degrés") == Log{"drone 1:tourne gauche 200."}));
+    CHECK((say("drone un tourne à gauche deux deux cents degrés") == Log{"drone 1:tourne gauche 200."}));
+    // pas de valeur après : « deux » est la valeur ; « deux virgule cinq » reste 2,5
+    CHECK((say("drone un avance deux") == Log{"drone 1:avance 2"}));
+    CHECK((say("drone un avance deux cases") == Log{"drone 1:avance 2"}));
+    CHECK((say("drone un tourne à gauche deux virgule cinq") == Log{"drone 1:tourne gauche 2.50"}));
+    // la lecture avec « de » ne l'emporte que si elle est valide : 200 dans les bornes, 100 non
+    CHECK((say("drone un vise deux cents") == Log{"drone 1:vise 200"}));
+    CHECK((say("drone un point deux trois") == Log{"drone 1:point 2,3"}));   // type sur mesure : vc::readNumber reste littéral
+    // Hors bornes, ou décimal pour un entier : refusé
+    CHECK(say("drone un avance de douze").empty() && rejections.size() == 1 &&
+          rejections[0].reason == Reason::InvalidParameter);
+    CHECK(say("drone un avance de trois virgule cinq").empty() && rejections[0].reason == Reason::InvalidParameter);
+    // Choix + décimal ; coordonnées composées de deux décimaux
+    CHECK((say("drone un tourne à gauche de quarante cinq virgule cinq degrés") == Log{"drone 1:tourne gauche 45.5"}));
+    CHECK((say("drone un va en x trois y cinq") == Log{"drone 1:va 3.00 5.00"}));
+    CHECK((say("drone un va x moins deux y un virgule cinq") == Log{"drone 1:va -2.0 1.50"}));
+    // Mot d'une liste, valeur sur mesure, caractère, booléen, durée, ordinal
+    CHECK((say("drone un couleur bleu ciel") == Log{"drone 1:couleur bleu ciel"}));
+    CHECK((say("drone un mode vite") == Log{"drone 1:mode rapide"}));
+    CHECK((say("drone un lettre bé") == Log{"drone 1:lettre b"}));
+    CHECK((say("drone un lettre z") == Log{"drone 1:lettre z"}));
+    CHECK((say("drone un lumière éteinte") == Log{"drone 1:lumière faux"}));
+    CHECK((say("drone un attends une minute et demie") == Log{"drone 1:attends 90000ms"}));
+    CHECK((say("drone un attends 2,5 secondes") == Log{"drone 1:attends 2500ms"}));
+    CHECK((say("drone un choisis le troisième") == Log{"drone 1:choisis 3"}));
+    CHECK((say("drone un choisis le 1er") == Log{"drone 1:choisis 1"}));
+    CHECK(say("drone un choisis le vingt et unième").empty() && rejections[0].reason == Reason::InvalidParameter);
+    CHECK((say("drone un point trois cinq") == Log{"drone 1:point 3,5"}));
+    // Mot inconnu de la liste : paramètre manquant
+    CHECK(say("drone un couleur").empty() == true);
+
+    // Mots de liaison entre les acteurs consommés, puis un paramètre
+    CHECK((say("drone un tire sur drone deux et sur drone trois") == Log{"drone 1:tire @drone 2 @drone 3 1"}));
+    CHECK((say("drone un tire sur drone deux deux fois") == Log{"drone 1:tire @drone 2 2"}));
+
+    // Paramètre manquant en fin de phrase : en attente, complété par la phrase suivante
+    CHECK(say("drone un monte").empty() && rejections.empty() && ctrl.parser().hasPending());
+    CHECK((say("de trois") == Log{"drone 1:monte 3"}));
+    say("drone un monte");
+    CHECK((say("avance") == Log{"drone 1:avance 1"}) && rejections.size() == 1 &&
+          rejections[0].reason == Reason::MissingParameter);
+
+    // Grammaire : les mots des paramètres et les mots de liaison en font partie
+    auto phrases = v.phrases();
+    auto has = [&](const std::string& p) { return std::find(phrases.begin(), phrases.end(), p) != phrases.end(); };
+    CHECK(has("vingt") && has("virgule") && has("quatre-vingt-dix") && has("bleu ciel") && has("doucement") &&
+          has("bé") && has("secondes") && has("troisième") && has("degrés"));
+
+    // Noms lisibles
+    CHECK(drone.orders()[0]->name() == "avance <entier 1..10>?");
+
+    // Erreurs de déclaration
+    auto throws = [](auto f) {
+        try { f(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto noop = [](const vc::Actor&, const vc::Arguments&) {};
+    CHECK(throws([&] { drone.order({vc::integer()}, noop); }));                           // paramètre en tête
+    CHECK(throws([&] { vc::integer().orDefault(std::string("x")); }));                    // défaut d'un autre type
+    CHECK(throws([&] { vc::integer(5, 1); }));
+    CHECK(throws([&] { vc::oneOf(std::vector<std::string>{}); }));
+}
+
+static void testTypedMethods() {
+    using namespace std::chrono_literals;
+    struct Robot {
+        std::vector<std::string> calls;
+        void avancer(int cases) { calls.push_back("avance " + std::to_string(cases)); }
+        void tourner(const vc::Term& sens, double degres) { calls.push_back("tourne " + sens.name() + " " + std::to_string(int(degres))); }
+        void aller(float x, float y) { calls.push_back("va " + std::to_string(int(x)) + " " + std::to_string(int(y))); }
+        void attendre(std::chrono::seconds s) { calls.push_back("attends " + std::to_string(s.count())); }
+        void peindre(const std::string& couleur) { calls.push_back("peins " + couleur); }
+        void tirer(const vc::Actor& cible, long rafales) { calls.push_back("tire " + cible.name() + " x" + std::to_string(rafales)); }
+        void stop() { calls.push_back("stop"); }
+    };
+    Robot r1;
+    vc::VoiceController ctrl;
+    auto& v = ctrl.vocabulary();
+    v.fillers({"de", "à", "en", "et", "sur", "fois"});
+    auto& robot = v.actorType(v.term({"robots"}));
+    auto& x = v.term({"x"});
+    auto& y = v.term({"y"});
+    robot.order({v.term({"avance"}), vc::integer(1, 10).orDefault(1)}, vc::method(&Robot::avancer));
+    robot.order({v.term({"tourne"}), {v.term({"gauche"}), v.term({"droite"})}, vc::decimal(0, 360)}, vc::method(&Robot::tourner));
+    robot.order({v.term({"va"}), x, vc::decimal(), y, vc::decimal()}, vc::method(&Robot::aller));
+    robot.order({v.term({"attends"}), vc::duration()}, vc::method(&Robot::attendre));
+    robot.order({v.term({"peins"}), vc::oneOf({"rouge", "vert"})}, vc::method(&Robot::peindre));
+    robot.order({v.term({"tire sur"}), vc::actors({robot}), vc::integer().orDefault(1)}, vc::method(&Robot::tirer));
+    robot.order({v.term({"stop"})}, vc::method(&Robot::stop));
+    v.actor(robot, v.term({"robot un"})).setData(&r1);
+    v.actor(robot, v.term({"robot deux"}));
+    v.actor(robot, v.term({"robot trois"}));
+
+    ctrl.handleText("robot un avance de trois tourne à droite de quatre vingt dix va en x deux y sept "
+                    "attends trois secondes peins vert tire sur robot deux et robot trois deux fois stop");
+    CHECK((r1.calls == std::vector<std::string>{"avance 3", "tourne droite 90", "va 2 7", "attends 3", "peins vert",
+                                                "tire robot deux x2", "tire robot trois x2", "stop"}));
+
+    // Vérification à la déclaration : nombre et types des paramètres
+    auto throws = [](auto f) {
+        try { f(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    CHECK(throws([&] { robot.order({v.term({"a"})}, vc::method(&Robot::avancer)); }));                         // 1 param, 0 valeur
+    CHECK(throws([&] { robot.order({v.term({"b"}), vc::oneOf({"z"})}, vc::method(&Robot::avancer)); }));       // mot -> int
+    CHECK(throws([&] { robot.order({v.term({"c"}), vc::integer()}, vc::method(&Robot::peindre)); }));         // entier -> string
+    CHECK(throws([&] { robot.order({v.term({"d"}), vc::integer()}, vc::method(&Robot::stop)); }));            // 0 param, 1 valeur
+    CHECK(throws([&] { robot.order({v.term({"e"}), vc::integer()}, vc::method(&Robot::tourner)); }));         // 2 params, 1 valeur
+}
+
 static void testActorData() {
     struct Drone {
         int moves = 0;
@@ -516,6 +794,10 @@ int main() {
     testConsumedActors();
     testListening();
     testSelection();
+    testImplicitSingleActor();
+    testNumbers();
+    testParameters();
+    testTypedMethods();
     testActorData();
     testAudio();
 

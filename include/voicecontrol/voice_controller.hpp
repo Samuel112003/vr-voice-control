@@ -73,6 +73,13 @@ public:
     void setTargetTimeout(std::chrono::milliseconds timeout) { parser_.setTargetTimeout(timeout); }
     std::chrono::milliseconds targetTimeout() const { return parser_.targetTimeout(); }
 
+    /// Acteur seul de son type reçu sans être nommé (désactivé par défaut) :
+    /// voir CommandParser::setImplicitSingleActor et ActorType::setImplicitSingleActor
+    /// pour l'exception par type. Les ordres globaux restent toujours actifs.
+    /// Peut être appelé depuis n'importe quel thread.
+    void setImplicitSingleActor(bool enabled) { parser_.setImplicitSingleActor(enabled); }
+    bool implicitSingleActor() const { return parser_.implicitSingleActor(); }
+
     /// Appelé quand les acteurs visés changent (nommés, désélectionnés, délai
     /// écoulé), avec la nouvelle sélection (vide : plus personne).
     void onTargetsChanged(std::function<void(const std::vector<const Actor*>&)> callback) {

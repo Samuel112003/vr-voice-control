@@ -21,6 +21,7 @@ add_library(voicecontrol
     src/command_parser.cpp
     src/voice_controller.cpp
     src/audio.cpp
+    src/parameters.cpp
 )
 add_library(VoiceControl::voicecontrol ALIAS voicecontrol)
 

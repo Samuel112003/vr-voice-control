@@ -3,6 +3,7 @@
 #include "voicecontrol/command.hpp"
 #include "voicecontrol/vocabulary.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -81,6 +82,21 @@ public:
         pendingCandidates_.clear();
     }
 
+    /// Acteur seul de son type reçu sans être nommé : quand aucun acteur visé ne
+    /// connaît l'ordre, il est exécuté par l'acteur d'un type qui n'en a qu'un.
+    /// **Désactivé par défaut** : « avance », dit après la désélection d'un drone,
+    /// ferait sinon avancer une caméra unique. Chaque type peut faire exception
+    /// (ActorType::setImplicitSingleActor). Les ordres globaux ne sont pas
+    /// concernés : ils restent toujours actifs.
+    void setImplicitSingleActor(bool enabled) { implicitSingleActor_ = enabled; }
+    bool implicitSingleActor() const { return implicitSingleActor_; }
+
+    /// Vrai si l'acteur de `type` peut recevoir ses ordres sans être nommé
+    /// (seul de son type, et autorisé par son exception ou le réglage global).
+    bool isImplicit(const ActorType& type) const {
+        return type.actors().size() == 1 && type.implicitSingleActor().value_or(implicitSingleActor_.load());
+    }
+
     /// Remplace l'horloge (tests).
     void setClock(std::function<Clock::time_point()> now) { now_ = std::move(now); }
 
@@ -93,6 +109,9 @@ public:
     std::optional<NamedActors> readActors(const std::vector<std::string>& words, std::size_t pos) const;
 
 private:
+    /// Lecture des acteurs et des mots de liaison, pour Order::match.
+    MatchContext context() const;
+
     /// Vrai si un ordre d'un type de `actors` correspond à words[pos].
     bool startsOrderFor(const std::vector<const Actor*>& actors, const std::vector<std::string>& words,
                         std::size_t pos) const;
@@ -113,6 +132,7 @@ private:
     std::vector<const Actor*> targets_;
     Clock::time_point lastTargetUse_{};              // dernière fois qu'on a nommé les cibles ou qu'elles ont exécuté
     std::chrono::milliseconds targetTimeout_{10000};
+    std::atomic<bool> implicitSingleActor_{false};   // modifiable depuis le thread d'un bouton
 
     std::vector<std::string> pending_;            // mots de l'ordre en attente
     std::vector<const Order*> pendingCandidates_;

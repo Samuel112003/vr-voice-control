@@ -20,8 +20,11 @@ struct Rejection {
     enum class Reason {
         NoRecipient,     // aucun acteur visé ne connaît l'ordre, et aucun repli possible
         Ambiguous,       // plusieurs replis possibles (acteurs uniques / ordres globaux)
-        MissingActors,   // position acteurs sans aucun nom (ou ordre en attente abandonné)
-        InvalidActors,   // acteurs d'un type non consommable, ou en nombre hors de {min, max}
+        MissingParameter,   // paramètre ou acteurs absents (ou ordre en attente abandonné)
+        InvalidParameter,   // valeur refusée : hors bornes, entier attendu, type d'acteur non consommable,
+                            // nombre d'acteurs hors de {min, max}
+        MissingActors = MissingParameter,   // anciens noms
+        InvalidActors = InvalidParameter,
     };
     Reason reason;
     std::string words;                     // mots de la phrase concernés

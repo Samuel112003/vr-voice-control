@@ -14,10 +14,14 @@ std::string normalize(const std::string& text) {
     std::string out;
     out.reserve(text.size());
     bool pendingSpace = false;
+    auto isDigit = [](char ch) { return ch >= '0' && ch <= '9'; };
     for (std::size_t i = 0; i < text.size(); ++i) {
         char c = text[i];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == '.' || c == ';' ||
-            c == ':' || c == '!' || c == '?' || c == '"') {
+        // Séparateur décimal entre deux chiffres (« 2,5 », « 2.5 ») : conservé.
+        const bool decimalSeparator = (c == ',' || c == '.') && !pendingSpace && !out.empty() &&
+                                      isDigit(out.back()) && i + 1 < text.size() && isDigit(text[i + 1]);
+        if (!decimalSeparator && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == '.' ||
+                                  c == ';' || c == ':' || c == '!' || c == '?' || c == '"')) {
             pendingSpace = !out.empty();
             continue;
         }
@@ -60,7 +64,55 @@ bool matchesAt(const std::vector<std::string>& words, std::size_t pos, const std
     return std::equal(form.begin(), form.end(), words.begin() + static_cast<std::ptrdiff_t>(pos));
 }
 
+/// Description d'une valeur de position, pour les messages d'erreur.
+std::string describe(const Slot& slot) {
+    if (slot.isParam()) return slot.param().type().name();
+    if (slot.isActors()) return "acteurs";
+    return "terme";
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+const std::any& Arguments::at(std::size_t i) const {
+    if (i >= values.size())
+        throw std::out_of_range("Arguments : pas de valeur " + std::to_string(i) + " (il y en a " +
+                                std::to_string(values.size()) + ")");
+    return values[i];
+}
+
+namespace {
+template <class T>
+const T& typed(const std::any& v, std::size_t i, const char* what) {
+    const T* p = std::any_cast<T>(&v);
+    if (!p) throw std::logic_error("Arguments : la valeur " + std::to_string(i) + " n'est pas " + what);
+    return *p;
+}
+} // namespace
+
+long long Arguments::integer(std::size_t i) const { return typed<long long>(at(i), i, "un entier"); }
+
+double Arguments::decimal(std::size_t i) const {
+    const std::any& v = at(i);
+    if (const long long* n = std::any_cast<long long>(&v)) return static_cast<double>(*n);
+    return typed<double>(v, i, "un nombre");
+}
+
+bool Arguments::boolean(std::size_t i) const { return typed<bool>(at(i), i, "un booléen"); }
+char Arguments::character(std::size_t i) const { return typed<char>(at(i), i, "un caractère"); }
+const std::string& Arguments::word(std::size_t i) const { return typed<std::string>(at(i), i, "un mot"); }
+
+std::chrono::milliseconds Arguments::duration(std::size_t i) const {
+    return typed<std::chrono::milliseconds>(at(i), i, "une durée");
+}
+
+const Term& Arguments::term(std::size_t i) const { return *typed<const Term*>(at(i), i, "un terme"); }
+
+const std::vector<const Actor*>& Arguments::actorsAt(std::size_t i) const {
+    return typed<std::vector<const Actor*>>(at(i), i, "une liste d'acteurs");
+}
 
 // ---------------------------------------------------------------------------
 // Term / Slot
@@ -86,6 +138,13 @@ Slot::Slot(std::initializer_list<std::reference_wrapper<const Term>> choices) {
     if (choices_.empty()) throw std::invalid_argument("position d'ordre sans terme");
 }
 
+std::type_index Slot::valueType() const {
+    if (isParam()) return param().type().valueType();
+    if (isActors()) return typeid(std::vector<const Actor*>);
+    if (isChoice()) return typeid(const Term*);
+    return typeid(void);
+}
+
 // ---------------------------------------------------------------------------
 // Order
 // ---------------------------------------------------------------------------
@@ -94,14 +153,16 @@ Order::Order(std::vector<Slot> slots, const ActorType* owner, ActorAction actorA
       actorAction_(std::move(actorAction)), globalAction_(std::move(globalAction)) {
     if (slots_.empty()) throw std::invalid_argument("un ordre a besoin d'au moins un terme");
     if (owner_ ? !actorAction_ : !globalAction_) throw std::invalid_argument("ordre sans action");
+    // Les noms sont cherchés avant les ordres, et un paramètre en tête ferait
+    // reconnaître l'ordre à partir de n'importe quel nombre : un ordre commence
+    // toujours par un terme.
+    if (slots_.front().isActors() || slots_.front().isParam())
+        throw std::invalid_argument("un ordre doit commencer par un terme (pas un paramètre ni des acteurs)");
 
     std::size_t actorSlots = 0;
-    for (std::size_t i = 0; i < slots_.size(); ++i) {
-        if (!slots_[i].isActors()) continue;
-        const ActorParam& p = slots_[i].actorParam();
-        // Les noms sont cherchés avant les ordres : une position acteurs en tête
-        // serait toujours prise pour un changement de cible.
-        if (i == 0) throw std::invalid_argument("une position acteurs ne peut pas commencer un ordre");
+    for (const Slot& slot : slots_) {
+        if (!slot.isActors()) continue;
+        const ActorParam& p = slot.actorParam();
         if (++actorSlots > 1) throw std::invalid_argument("un ordre a au plus une position acteurs");
         if (p.types.empty()) throw std::invalid_argument("position acteurs sans type consommable");
         if (p.count.min == 0 || p.count.max < p.count.min)
@@ -113,6 +174,11 @@ std::string Order::name() const {
     std::string out;
     for (const Slot& slot : slots_) {
         if (!out.empty()) out += ' ';
+        if (slot.isParam()) {
+            out += '<' + slot.param().type().name() + '>';
+            if (slot.param().defaultValue()) out += '?';
+            continue;
+        }
         if (slot.isActors()) {
             const ActorParam& p = slot.actorParam();
             out += '<';
@@ -137,32 +203,85 @@ std::string Order::name() const {
 
 bool betterMatch(const Order::Match& a, const Order::Match& b) {
     if (a.end != b.end) return a.end > b.end;
-    return a.status == Order::Match::Status::Ok && b.status != Order::Match::Status::Ok;
+    const bool aOk = a.status == Order::Match::Status::Ok, bOk = b.status == Order::Match::Status::Ok;
+    if (aOk != bOk) return aOk;
+    return a.homophones > b.homophones;   // « deux » lu « de » de préférence
 }
 
 std::optional<Order::Match> Order::match(const std::vector<std::string>& words, std::size_t pos,
-                                         const ActorReader& readActors) const {
+                                         const MatchContext& context) const {
     std::optional<Match> best;
     Arguments args;
-    search(words, pos, 0, readActors, args, best);
+    search(words, pos, 0, context, args, 0, best);
     return best;
 }
 
 void Order::search(const std::vector<std::string>& words, std::size_t pos, std::size_t index,
-                   const ActorReader& readActors, Arguments& args, std::optional<Match>& best) const {
-    auto consider = [&best](Match m) {
+                   const MatchContext& context, Arguments& args, int homophones, std::optional<Match>& best) const {
+    // Mots de liaison tolérés entre deux positions (pas avant la première).
+    if (index > 0 && index < slots_.size() && context.skipFillers) {
+        const std::size_t after = context.skipFillers(words, pos);
+        if (after != pos) searchAt(words, after, index, context, args, homophones, true, best);
+    }
+    searchAt(words, pos, index, context, args, homophones, false, best);
+}
+
+void Order::searchAt(const std::vector<std::string>& words, std::size_t pos, std::size_t index,
+                     const MatchContext& context, Arguments& args, int homophones, bool afterFiller,
+                     std::optional<Match>& best) const {
+    using Status = Match::Status;
+    auto consider = [&best, homophones](Match m, int extraHomophones = 0) {
+        m.homophones = homophones + extraHomophones;
         if (!best || betterMatch(m, *best)) best = std::move(m);
     };
     if (index == slots_.size()) {
-        consider(Match{pos, args, Match::Status::Ok});
+        consider(Match{pos, args, Status::Ok});
         return;
     }
     const Slot& slot = slots_[index];
 
+    if (slot.isParam()) {
+        const Param& param = slot.param();
+        if (param.defaultValue()) {   // paramètre facultatif : essayer aussi sans lui
+            args.values.push_back(*param.defaultValue());
+            search(words, pos, index + 1, context, args, homophones, best);
+            args.values.pop_back();
+        }
+        // Homophone d'un mot de liaison suivi d'une valeur (« deux cents » entendu
+        // pour « de cent ») : lecture avec le mot de liaison, préférée à égalité
+        // (betterMatch). Seulement si une valeur suit vraiment : « avance deux » = 2.
+        if (context.skipHomophone && !afterFiller) {   // « de deux cents » : le « de » est déjà là
+            const std::size_t after = context.skipHomophone(words, pos);
+            auto h = after > pos ? param.type().read(words, after) : std::nullopt;
+            if (h && h->end > after) {
+                if (!h->valid) {
+                    consider(Match{h->end, args, Status::InvalidParameter}, 1);
+                } else {
+                    args.values.push_back(std::move(h->value));
+                    search(words, h->end, index + 1, context, args, homophones + 1, best);
+                    args.values.pop_back();
+                }
+            }
+        }
+        auto v = param.type().read(words, pos);
+        if (!v || v->end <= pos) {
+            if (!param.defaultValue()) consider(Match{pos, args, Status::MissingParameter});
+            return;
+        }
+        if (!v->valid) {
+            consider(Match{v->end, args, Status::InvalidParameter});
+            return;
+        }
+        args.values.push_back(std::move(v->value));
+        search(words, v->end, index + 1, context, args, homophones, best);
+        args.values.pop_back();
+        return;
+    }
+
     if (slot.isActors()) {
-        auto named = readActors ? readActors(words, pos) : std::nullopt;
+        auto named = context.readActors ? context.readActors(words, pos) : std::nullopt;
         if (!named) {
-            consider(Match{pos, args, Match::Status::MissingActors});
+            consider(Match{pos, args, Status::MissingParameter});
             return;
         }
         std::vector<const Actor*> found = std::move(named->actors);
@@ -172,23 +291,32 @@ void Order::search(const std::vector<std::string>& words, std::size_t pos, std::
         for (const Actor* a : found)
             valid = valid && std::find(p.types.begin(), p.types.end(), &a->type()) != p.types.end();
         if (!valid) {
-            Match m{end, args, Match::Status::InvalidActors};
-            m.args.actors = std::move(found);
+            Match m{end, args, Status::InvalidParameter};
+            m.args.actors.insert(m.args.actors.end(), found.begin(), found.end());
             consider(std::move(m));
             return;
         }
-        args.actors = std::move(found);
-        search(words, end, index + 1, readActors, args, best);
-        args.actors.clear();
+        const std::size_t before = args.actors.size();
+        args.actors.insert(args.actors.end(), found.begin(), found.end());
+        args.values.push_back(found);
+        search(words, end, index + 1, context, args, homophones, best);
+        args.values.pop_back();
+        args.actors.resize(before);
         return;
     }
 
     for (const Term* term : slot.choices()) {
         for (const auto& form : term->tokens()) {
             if (!matchesAt(words, pos, form)) continue;
-            if (slot.isChoice()) args.terms.push_back(term);
-            search(words, pos + form.size(), index + 1, readActors, args, best);
-            if (slot.isChoice()) args.terms.pop_back();
+            if (slot.isChoice()) {
+                args.terms.push_back(term);
+                args.values.push_back(term);
+            }
+            search(words, pos + form.size(), index + 1, context, args, homophones, best);
+            if (slot.isChoice()) {
+                args.terms.pop_back();
+                args.values.pop_back();
+            }
         }
     }
 }
@@ -207,6 +335,24 @@ void Order::execute(const Arguments& args) const {
 Order& ActorType::order(std::vector<Slot> slots, ActorAction action) {
     orders_.push_back(std::make_unique<Order>(std::move(slots), this, std::move(action), GlobalAction{}));
     return *orders_.back();
+}
+
+Order& ActorType::order(std::vector<Slot> slots, const Method& method) {
+    if (!method.takesArguments) {
+        std::vector<const Slot*> valued;
+        for (const Slot& s : slots)
+            if (s.producesValue()) valued.push_back(&s);
+        if (method.accepts.size() != valued.size())
+            throw std::invalid_argument("vc::method : la méthode a " + std::to_string(method.accepts.size()) +
+                                        " paramètre(s), l'ordre produit " + std::to_string(valued.size()) +
+                                        " valeur(s)");
+        for (std::size_t i = 0; i < valued.size(); ++i)
+            if (!method.accepts[i](valued[i]->valueType()))
+                throw std::invalid_argument("vc::method : le paramètre " + std::to_string(i + 1) +
+                                            " de la méthode ne peut pas recevoir la valeur « " +
+                                            describe(*valued[i]) + " »");
+    }
+    return order(std::move(slots), method.action);
 }
 
 std::vector<const Order*> ActorType::orders() const {
@@ -237,6 +383,40 @@ Actor& Vocabulary::actor(ActorType& type, const Term& term) {
 Order& Vocabulary::order(std::vector<Slot> slots, GlobalAction action) {
     orders_.push_back(std::make_unique<Order>(std::move(slots), nullptr, ActorAction{}, std::move(action)));
     return *orders_.back();
+}
+
+void Vocabulary::fillers(const std::vector<std::string>& words) {
+    for (const auto& w : words) {
+        auto t = tokenize(w);
+        if (t.empty()) throw std::invalid_argument("mot de liaison vide");
+        fillerForms_.push_back(normalize(w));
+        fillerTokens_.push_back(std::move(t));
+    }
+}
+
+void Vocabulary::homophone(const std::string& heard, const std::string& filler) {
+    if (std::find(fillerForms_.begin(), fillerForms_.end(), normalize(filler)) == fillerForms_.end())
+        throw std::invalid_argument("homophone : « " + filler + " » n'est pas un mot de liaison déclaré (fillers)");
+    auto t = tokenize(heard);
+    if (t.empty()) throw std::invalid_argument("homophone vide");
+    homophoneTokens_.push_back(std::move(t));
+}
+
+std::size_t Vocabulary::skipHomophone(const std::vector<std::string>& words, std::size_t pos) const {
+    std::size_t end = pos;
+    for (const auto& h : homophoneTokens_)
+        if (matchesAt(words, pos, h)) end = std::max(end, pos + h.size());
+    return end;
+}
+
+std::size_t Vocabulary::skipFillers(const std::vector<std::string>& words, std::size_t pos) const {
+    for (;;) {
+        std::size_t next = pos;
+        for (const auto& f : fillerTokens_)
+            if (matchesAt(words, pos, f)) next = std::max(next, pos + f.size());
+        if (next == pos) return pos;
+        pos = next;
+    }
 }
 
 std::vector<const ActorType*> Vocabulary::types() const {
@@ -274,6 +454,16 @@ std::vector<std::string> Vocabulary::phrases() const {
     for (const auto& t : terms_) add(*t);
     for (const auto& t : types_) add(t->term());     // au cas où le terme vient d'ailleurs
     for (const auto& a : actors_) add(a->term());
+    unique.insert(fillerForms_.begin(), fillerForms_.end());
+    // Mots des paramètres (nombres, unités, listes de mots...)
+    auto addParams = [&unique](const Order& o) {
+        for (const Slot& s : o.slots())
+            if (s.isParam())
+                for (const auto& p : s.param().type().phrases()) unique.insert(normalize(p));
+    };
+    for (const auto& t : types_)
+        for (const Order* o : t->orders()) addParams(*o);
+    for (const auto& o : orders_) addParams(*o);
     return {unique.begin(), unique.end()};
 }
 

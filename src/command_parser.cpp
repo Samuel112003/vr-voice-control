@@ -18,10 +18,10 @@ struct Hit {
 
 /// Meilleure correspondance parmi `orders` (voir betterMatch ; la première en cas d'égalité).
 std::optional<Hit> bestOf(const std::vector<const Order*>& orders, const std::vector<std::string>& words,
-                          std::size_t pos, const ActorReader& reader) {
+                          std::size_t pos, const MatchContext& context) {
     std::optional<Hit> best;
     for (const Order* o : orders) {
-        auto m = o->match(words, pos, reader);
+        auto m = o->match(words, pos, context);
         if (m && (!best || betterMatch(*m, best->match))) best = Hit{o, std::move(*m)};
     }
     return best;
@@ -64,13 +64,24 @@ void CommandParser::parse(const std::string& text, const CommandSink& onCommand,
     // Délai de sélection dépassé : les acteurs visés (et l'ordre en attente) sont oubliés.
     expireTargets();
 
-    // Ordre en attente : complété si la phrase commence par des noms, sinon abandonné.
+    // Ordre en attente : complété si, recollé au début de cette phrase, il se
+    // reconnaît au-delà de ses propres mots (« drone un tire sur » + « drone deux »,
+    // « drone un monte » + « de trois ») ; sinon abandonné.
     if (!pending_.empty()) {
-        bool alive = now() - pendingSince_ <= pendingTimeout_;
-        if (alive && matchName(words, 0)) {
-            words.insert(words.begin(), pending_.begin(), pending_.end());
+        const bool alive = now() - pendingSince_ <= pendingTimeout_;
+        std::vector<std::string> joined = pending_;
+        joined.insert(joined.end(), words.begin(), words.end());
+        bool completes = false;
+        const MatchContext ctx = context();
+        for (const Order* o : pendingCandidates_) {
+            auto m = o->match(joined, 0, ctx);
+            completes = completes ||
+                        (m && m->end > pending_.size() && m->status != Order::Match::Status::MissingParameter);
+        }
+        if (alive && completes) {
+            words = std::move(joined);
         } else if (onRejection) {
-            onRejection({Rejection::Reason::MissingActors, join(pending_, 0, pending_.size()), pendingCandidates_});
+            onRejection({Rejection::Reason::MissingParameter, join(pending_, 0, pending_.size()), pendingCandidates_});
         }
         pending_.clear();
         pendingCandidates_.clear();
@@ -122,14 +133,18 @@ std::optional<NamedActors> CommandParser::matchName(const std::vector<std::strin
 }
 
 std::optional<NamedActors> CommandParser::readActors(const std::vector<std::string>& words, std::size_t pos) const {
-    // Noms consécutifs, par groupe (un nom d'acteur, ou un nom de type = tous ses acteurs).
+    // Noms consécutifs, par groupe (un nom d'acteur, ou un nom de type = tous ses acteurs),
+    // éventuellement séparés par des mots de liaison (« drone deux et sur drone trois »).
     std::vector<NamedActors> groups;
-    for (std::size_t p = pos; auto g = matchName(words, p); p = g->end) groups.push_back(std::move(*g));
+    for (std::size_t p = pos; auto g = matchName(words, p); p = vocabulary_.skipFillers(words, g->end))
+        groups.push_back(std::move(*g));
     if (groups.empty()) return std::nullopt;
 
     // "drone un tire sur drone trois drone deux tire sur drone un" : le dernier nom,
     // suivi d'un ordre qu'il sait exécuter, est le sujet de cet ordre, pas une cible.
-    if (groups.size() >= 2 && startsOrderFor(groups.back().actors, words, groups.back().end)) groups.pop_back();
+    if (groups.size() >= 2 &&
+        startsOrderFor(groups.back().actors, words, vocabulary_.skipFillers(words, groups.back().end)))
+        groups.pop_back();
 
     NamedActors out{{}, groups.back().end};
     for (const NamedActors& g : groups)
@@ -139,17 +154,23 @@ std::optional<NamedActors> CommandParser::readActors(const std::vector<std::stri
 
 bool CommandParser::startsOrderFor(const std::vector<const Actor*>& actors, const std::vector<std::string>& words,
                                    std::size_t pos) const {
-    const ActorReader reader = [this](const std::vector<std::string>& w, std::size_t p) { return readActors(w, p); };
+    const MatchContext ctx = context();
     std::vector<const ActorType*> types;
     for (const Actor* a : actors) pushUnique(types, &a->type());
     for (const ActorType* type : types)
         for (const Order* o : type->orders())
-            if (o->match(words, pos, reader)) return true;
+            if (o->match(words, pos, ctx)) return true;
     return false;
 }
 
+MatchContext CommandParser::context() const {
+    return {[this](const std::vector<std::string>& w, std::size_t p) { return readActors(w, p); },
+            [this](const std::vector<std::string>& w, std::size_t p) { return vocabulary_.skipFillers(w, p); },
+            [this](const std::vector<std::string>& w, std::size_t p) { return vocabulary_.skipHomophone(w, p); }};
+}
+
 std::size_t CommandParser::matchOrder(const std::vector<std::string>& words, std::size_t pos, Sinks& sinks) {
-    const ActorReader reader = [this](const std::vector<std::string>& w, std::size_t p) { return readActors(w, p); };
+    const MatchContext reader = context();
 
     auto reject = [&](Rejection::Reason reason, const std::vector<const Order*>& candidates, std::size_t end) {
         if (sinks.rejection) sinks.rejection({reason, join(words, pos, end), candidates});
@@ -179,12 +200,12 @@ std::size_t CommandParser::matchOrder(const std::vector<std::string>& words, std
                 ready.push_back(std::move(c));
                 break;
             }
-            case Order::Match::Status::InvalidActors:
-                reject(Rejection::Reason::InvalidActors, {h.order}, end);
+            case Order::Match::Status::InvalidParameter:
+                reject(Rejection::Reason::InvalidParameter, {h.order}, end);
                 break;
-            case Order::Match::Status::MissingActors:
+            case Order::Match::Status::MissingParameter:
                 if (canWait) waiting.push_back(h.order);
-                else reject(Rejection::Reason::MissingActors, {h.order}, end);
+                else reject(Rejection::Reason::MissingParameter, {h.order}, end);
                 break;
             }
         }
@@ -214,9 +235,10 @@ std::size_t CommandParser::matchOrder(const std::vector<std::string>& words, std
     for (const ActorType* type : targetTypes) keepLongest(hits, bestOf(type->orders(), words, pos, reader));
     if (!hits.empty()) return accept(hits, true);
 
-    // 2. Repli : acteur d'un type qui n'en a qu'un, ou ordre global. Doit être unique.
+    // 2. Repli : ordre global (toujours), ou acteur seul de son type si la règle
+    //    est activée pour ce type (désactivée par défaut). Doit être unique.
     for (const ActorType* type : vocabulary_.types())
-        if (type->actors().size() == 1) keepLongest(hits, bestOf(type->orders(), words, pos, reader));
+        if (isImplicit(*type)) keepLongest(hits, bestOf(type->orders(), words, pos, reader));
     for (const Order* o : vocabulary_.globalOrders()) keepLongest(hits, bestOf({o}, words, pos, reader));
     if (hits.size() > 1) {
         const std::size_t end = hits.front().match.end;
@@ -227,7 +249,7 @@ std::size_t CommandParser::matchOrder(const std::vector<std::string>& words, std
 
     // 3. Ordre connu, mais d'aucun acteur visé ni d'aucun repli : signalé, non exécuté.
     for (const ActorType* type : vocabulary_.types())
-        if (type->actors().size() != 1) keepLongest(hits, bestOf(type->orders(), words, pos, reader));
+        if (!isImplicit(*type)) keepLongest(hits, bestOf(type->orders(), words, pos, reader));
     if (!hits.empty()) {
         const std::size_t end = hits.front().match.end;
         reject(Rejection::Reason::NoRecipient, ordersOf(hits), end);
