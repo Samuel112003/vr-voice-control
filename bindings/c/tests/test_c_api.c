@@ -57,6 +57,16 @@ int main(void) {
     check(vc_handle_text(controller, "sphere avance") == 1, "'sphere avance' gives 1 order");
     expectEvent(controller, "sphere", "forward");
 
+    printf("        speech recognition built in: %s\n", vc_has_speech() ? "yes" : "no"); 
+
+    check(vc_load_speech_model(NULL, "model", 16000.0f) == -1, "load rejects NULL controller");
+    check(vc_load_speech_model(controller, "does-not-exist", 16000.0f) == -1, "missing model rejected");
+
+    short silence[1600] = { 0 };
+    check(vc_feed_audio(NULL, silence, 1600) == -1, "feed rejects NULL controller");
+    check(vc_feed_audio(controller, silence, 1600) == 0, "feed without model does nothing");
+    check(vc_last_transcript(controller)[0] == '\0', "no transcript yet");
+
     vc_clear_targets(controller);
     vc_destroy(controller);
     vc_destroy(NULL);

@@ -43,6 +43,14 @@ typedef struct vc_event {
 
 VC_C_API int vc_poll(vc_controller* controller, vc_event* out);
 
+VC_C_API int vc_has_speech(void);
+
+VC_C_API int vc_load_speech_model(vc_controller* controller, const char* model_path, float sample_rate);
+
+VC_C_API int vc_feed_audio(vc_controller* controller, const short* samples, int count);
+
+VC_C_API const char* vc_last_transcript(vc_controller* controller);
+
 #ifdef __cplusplus
 }
 #endif

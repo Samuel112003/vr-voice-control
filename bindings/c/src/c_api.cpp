@@ -6,6 +6,8 @@
 #include <new>
 #include <string>
 #include <vector>
+#include <memory>
+#include <cstdint>
 
 struct PendingEvent {
     std::string actor;
@@ -21,6 +23,7 @@ struct vc_controller {
     std::deque<PendingEvent> queue;
     PendingEvent current;
     std::map<std::string, vc::ActorType*> types;
+    std::string transcript;
 };
 
 namespace {
@@ -75,7 +78,13 @@ int vc_api_version(void) {
 }
 
 vc_controller* vc_create(void) {
-    return new (std::nothrow) vc_controller();
+    vc_controller* controller = new (std::nothrow) vc_controller();
+    if (controller != nullptr) {
+        controller->controller.onTranscript([controller](const std::string& text) {
+            controller->transcript = text;
+            });
+    }
+    return controller;
 }
 
 void vc_destroy(vc_controller* controller) {
@@ -163,4 +172,52 @@ int vc_poll(vc_controller* controller, vc_event* out) {
     out->value = controller->current.value;
     out->has_value = controller->current.hasValue ? 1 : 0;
     return 1;
+}
+
+int vc_has_speech(void) {
+#ifdef VC_WITH_VOSK
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int vc_load_speech_model(vc_controller* controller, const char* model_path, float sample_rate) {
+    if (controller == nullptr || model_path == nullptr || sample_rate <= 0.0f) {
+        return -1;
+    }
+#ifdef VC_WITH_VOSK
+    try {
+        vc::VoskRecognizer::setLogLevel(-1);
+        controller->controller.setRecognizer(std::make_unique<vc::VoskRecognizer>(model_path, sample_rate));
+        return 0;
+    }
+    catch (...) {
+        return -1;
+    }
+#else
+    return -1;
+#endif
+}
+
+int vc_feed_audio(vc_controller* controller, const short* samples, int count) {
+    if (controller == nullptr || samples == nullptr || count < 0) {
+        return -1;
+    }
+    controller->transcript.clear();
+    try {
+        auto commands = controller->controller.feedAudio(reinterpret_cast<const std::int16_t*>(samples),
+            static_cast<std::size_t>(count));
+        return static_cast<int>(commands.size());
+    }
+    catch (...) {
+        return -1;
+    }
+}
+
+const char* vc_last_transcript(vc_controller* controller) {
+    if (controller == nullptr) {
+        return "";
+    }
+    return controller->transcript.c_str();
 }
