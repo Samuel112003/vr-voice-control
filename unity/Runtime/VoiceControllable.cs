@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using System.Globalization;
 
 public class VoiceControllable : MonoBehaviour {
     public string id;
@@ -13,6 +14,10 @@ public class VoiceControllable : MonoBehaviour {
     Rigidbody body;
     Vector3 velocity;
     float remainingTime;
+    Vector3 startPosition;
+    Quaternion startRotation;
+    Renderer targetRenderer;
+    Material startMaterial;
 
     public static IEnumerable<VoiceControllable> All {
         get { return registry.Values; }
@@ -22,8 +27,16 @@ public class VoiceControllable : MonoBehaviour {
         get { return string.IsNullOrEmpty(otherNames) ? id : id + "|" + otherNames; }
     }
 
-    void Awake() {
+    void Awake()
+    {
         body = GetComponent<Rigidbody>();
+        startPosition = transform.position;
+        startRotation = transform.rotation;
+        targetRenderer = GetComponentInChildren<Renderer>();
+        if (targetRenderer != null)
+        {
+            startMaterial = targetRenderer.sharedMaterial;
+        }
     }
 
     void OnEnable() {
@@ -48,27 +61,88 @@ public class VoiceControllable : MonoBehaviour {
         return registry.TryGetValue(wantedId, out found) ? found : null;
     }
 
-    public void Execute(string action) {
-        switch (action) {
-            case "forward": Move(ViewForward()); break;
-            case "back": Move(-ViewForward()); break;
-            case "left": Move(-ViewRight()); break;
-            case "right": Move(ViewRight()); break;
+    public void Execute(string action)
+    {
+        string name = action;
+        string argument = null;
+        int colon = action.IndexOf(':');
+        if (colon >= 0)
+        {
+            name = action.Substring(0, colon);
+            argument = action.Substring(colon + 1);
+        }
+
+        switch (name)
+        {
+            case "forward": Move(ViewForward(), Distance(argument)); break;
+            case "back": Move(-ViewForward(), Distance(argument)); break;
+            case "left": Move(-ViewRight(), Distance(argument)); break;
+            case "right": Move(ViewRight(), Distance(argument)); break;
             case "jump": Jump(); break;
+            case "color": SetColor(argument); break;
+            case "reset": ResetToStart(); break;
             default: Debug.LogWarning(id + " does not know the action '" + action + "'", this); break;
         }
     }
 
-    void Move(Vector3 direction) {
-        velocity = direction * speed;
-        remainingTime = step / speed;
+    float Distance(string argument)
+    {
+        float distance;
+        if (argument != null && float.TryParse(argument, NumberStyles.Float, CultureInfo.InvariantCulture, out distance))
+        {
+            return distance;
+        }
+        return step;
     }
 
+    void SetColor(string colorName)
+    {
+        Renderer target = targetRenderer;
+        if (target == null)
+        {
+            Debug.LogWarning(id + " has no Renderer to color", this);
+            return;
+        }
+        switch (colorName)
+        {
+            case "red": target.material.color = Color.red; break;
+            case "blue": target.material.color = new Color(0.2f, 0.4f, 1f); break;
+            case "green": target.material.color = Color.green; break;
+            default: Debug.LogWarning(id + " does not know the color '" + colorName + "'", this); break;
+        }
+    }
+
+    void Move(Vector3 direction, float distance)
+    {
+        velocity = direction * speed;
+        remainingTime = distance / speed;
+    }
+    
     void Jump() {
         if (body != null && !body.isKinematic) {
             body.AddForce(Vector3.up * jumpSpeed, ForceMode.VelocityChange);
         } else {
             transform.position += Vector3.up * step;
+        }
+    }
+
+    public void ResetToStart()
+    {
+        remainingTime = 0f;
+        if (body != null && !body.isKinematic)
+        {
+            body.velocity = Vector3.zero;
+            body.angularVelocity = Vector3.zero;
+        }
+        if (body != null)
+        {
+            body.position = startPosition;
+            body.rotation = startRotation;
+        }
+        transform.SetPositionAndRotation(startPosition, startRotation);
+        if (targetRenderer != null && startMaterial != null)
+        {
+            targetRenderer.sharedMaterial = startMaterial;
         }
     }
 

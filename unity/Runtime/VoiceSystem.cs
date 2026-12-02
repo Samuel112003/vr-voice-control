@@ -38,6 +38,11 @@ public class VoiceSystem : MonoBehaviour {
         VoiceControlNative.AddOrder(controller, ObjectType, "left", "à gauche|va à gauche|gauche");
         VoiceControlNative.AddOrder(controller, ObjectType, "right", "à droite|va à droite|droite");
         VoiceControlNative.AddOrder(controller, ObjectType, "jump", "saute|sautez");
+        VoiceControlNative.AddOrder(controller, ObjectType, "back:2", "recule de deux mètres|recule de 2 mètres|recule de deux|recule de 2");
+        VoiceControlNative.AddOrder(controller, ObjectType, "color:red", "en rouge|deviens rouge|rouge");
+        VoiceControlNative.AddOrder(controller, ObjectType, "color:blue", "en bleu|deviens bleu|deviens bleue|bleu|bleue");
+        VoiceControlNative.AddOrder(controller, ObjectType, "color:green", "en vert|deviens vert|deviens verte|vert|verte");
+        VoiceControlNative.AddOrder(controller, ObjectType, "reset", "reviens|reviens à ta place|à ta place|réinitialise|reset");
 
         foreach (VoiceControllable controllable in VoiceControllable.All) {
             int result = VoiceControlNative.AddActor(controller, ObjectType, controllable.SpokenForms);
